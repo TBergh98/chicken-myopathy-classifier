@@ -2,12 +2,7 @@ name: vocalizzazioni-audio
 channels:
   - defaults
 dependencies:
-  - python=3.10
+  - python=3.11
   - pip
   - pip:
-    - numpy
-    - pandas
-    - librosa
-    - soundfile
-    - scipy
-    - tqdm
+    - -r requirements.txt

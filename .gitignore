@@ -41,3 +41,10 @@ htmlcov/
 
 # Keep reference docs out of public sync
 /docs/reference/
+/results/
+
+# Private, not useful to others: stays on this machine only
+/session_logs/
+/logs/
+CLAUDE.local.md
+.claude/settings.local.json
