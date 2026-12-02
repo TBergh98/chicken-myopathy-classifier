@@ -38,7 +38,8 @@ def analyze(args):
     import pandas as pd
     df, _ = build_dataset(args.data_root)
     feats = pd.read_parquet(FEATURES)
-    run_all(df.merge(feats, on="bird_uid", validate="1:1"), RESULTS, n_repeats=args.repeats)
+    out = RESULTS if args.target == "myopathy" else RESULTS / args.target
+    run_all(df.merge(feats, on="bird_uid", validate="1:1"), out, n_repeats=args.repeats, target=args.target)
 
 
 if __name__ == "__main__":
@@ -48,5 +49,7 @@ if __name__ == "__main__":
     p.add_argument("--limit", type=int, default=0, help="features: only the first N birds (smoke run)")
     p.add_argument("--jobs", type=int, default=-1, help="features: parallel workers")
     p.add_argument("--repeats", type=int, default=10, help="analyze: repeats of the grouped CV")
+    p.add_argument("--target", choices=["myopathy", "myopathy_any"], default="myopathy",
+                   help="analyze: >= 1 (primary, results/) or > 0 incl. grade 0.5 (results/myopathy_any/)")
     args = p.parse_args()
     {"qc": qc, "features": features, "analyze": analyze}[args.command](args)

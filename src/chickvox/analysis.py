@@ -106,6 +106,48 @@ def leave_one_trial_out(df: pd.DataFrame, target: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+SCREENING_MODELS = {"S0_sex+trial": ([], META_CAT), "S1_sex+trial+audio": (AUDIO_COLUMNS, META_CAT)}
+
+
+def screening_scope(df: pd.DataFrame, target: str, oof_audio: np.ndarray, n_repeats: int) -> dict:
+    """Barn screening: no scale available. (1) audio AUC inside each trial, (2) baseline without weight,
+    (3) can audio stand in for the scale (audio -> weight)?"""
+    # 1a. audio-only model trained and tested inside one trial (pen-grouped)
+    within = pd.concat([grouped_cv(d, target, n_repeats, {"B_audio": MODELS["B_audio"]})[0].assign(trial=t)
+                        for t, d in df.groupby("trial")])
+    within = within.groupby("trial")["roc_auc"].agg(["mean", "std", "size"]).round(3)
+    within.columns = ["within_trial_cv_auc_mean", "sd", "n_folds"]
+    # 1b. pooled audio model (main CV, repeat 0), its out-of-fold scores ranked within each trial
+    within["pooled_model_auc_within_trial"] = [round(roc_auc_score(d[target], oof_audio[d.index]), 3)
+                                               for _, d in df.reset_index(drop=True).groupby("trial")]
+    # 2. baseline without weight
+    folds, _ = grouped_cv(df, target, n_repeats, SCREENING_MODELS)
+    no_weight = summarise(folds)
+    delta = delta_auc(folds, "S0_sex+trial", "S1_sex+trial+audio")
+    # 3. acoustic scale: pen-grouped out-of-fold prediction of live weight
+    from sklearn.linear_model import RidgeCV
+    from sklearn.metrics import r2_score
+    from sklearn.model_selection import GroupKFold, cross_val_predict
+
+    def oof_weight(num, cat):
+        pre = ColumnTransformer([("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), num),
+                                 ("cat", OneHotEncoder(handle_unknown="ignore"), cat)])
+        reg = make_pipeline(pre, RidgeCV(alphas=np.logspace(-2, 4, 13)))
+        return cross_val_predict(reg, df[num + cat], df["live_weight_g"], groups=df["pen_uid"], cv=GroupKFold(5))
+
+    w = {"audio": oof_weight(AUDIO_COLUMNS, []), "sex+trial": oof_weight([], META_CAT),
+         "sex+trial+audio": oof_weight(AUDIO_COLUMNS, META_CAT)}
+    r2 = pd.DataFrame([{"predictors": k, "r2_pooled": round(r2_score(df["live_weight_g"], v), 3),
+                        **{f"r2_{t}": round(r2_score(d["live_weight_g"], v[d.index]), 3)
+                           for t, d in df.reset_index(drop=True).groupby("trial")}} for k, v in w.items()])
+    d0 = df.reset_index(drop=True)
+    scale = pd.DataFrame([{"trial": t, "n": len(d), "positives": int(d[target].sum()),
+                           "auc_real_weight": round(roc_auc_score(d[target], d["live_weight_g"]), 3),
+                           "auc_acoustic_weight": round(roc_auc_score(d[target], w["audio"][d.index]), 3)}
+                          for t, d in d0.groupby("trial")])
+    return {"within": within, "no_weight": no_weight, "delta": delta, "r2": r2, "scale": scale}
+
+
 def gee_odds_ratio(df: pd.DataFrame, feature: str, target: str) -> dict:
     """Logistic GEE target ~ z(feature) + z(weight) [+ trial] [+ sex], exchangeable within pen."""
     z = lambda s: (s - s.mean()) / s.std()  # noqa: E731
@@ -123,7 +165,8 @@ def gee_odds_ratio(df: pd.DataFrame, feature: str, target: str) -> dict:
 def per_trial_consistency(df: pd.DataFrame, target: str, features: list[str]) -> pd.DataFrame:
     """Same GEE within each trial: does the effect point the same way everywhere?"""
     rows = [{"trial": t, **gee_odds_ratio(d, f, target)} for f in features for t, d in df.groupby("trial")]
-    return pd.DataFrame(rows)[["feature", "trial", "n", "odds_ratio_per_sd", "ci_low", "ci_high"]].round(2)
+    cols = ["feature", "trial", "n", "odds_ratio_per_sd", "ci_low", "ci_high"]
+    return pd.DataFrame(rows, columns=cols)[cols].round(2)  # empty table when no feature passes FDR
 
 
 def univariate_gee(df: pd.DataFrame, target: str) -> pd.DataFrame:
@@ -166,9 +209,33 @@ def plot_forest(uni, path):
     plt.close(fig)
 
 
-def run_all(df: pd.DataFrame, out: Path, n_repeats: int = 10, n_perm: int = 200) -> None:
+TARGETS = {"myopathy": "max(WS, WB, SM) >= 1", "myopathy_any": "max(WS, WB, SM) > 0 (includes grade 0.5)"}
+
+
+def target_comparison(df: pd.DataFrame, n_repeats: int) -> pd.DataFrame:
+    """Train on each target, score every model against BOTH label sets on the same pen-grouped splits,
+    so the two target definitions are compared on identical ground truth."""
+    grade = df[["ws", "wb", "sm"]].max(axis=1).clip(upper=1).mul(2).astype(int)  # 0 / 0.5 / >=1 strata
+    rows = []
+    for rep in range(n_repeats):
+        for fold, (tr, te) in enumerate(StratifiedGroupKFold(5, shuffle=True, random_state=rep)
+                                        .split(df, grade, df["pen_uid"])):
+            train, test = df.iloc[tr], df.iloc[te]
+            if min(test[t].nunique() for t in TARGETS) < 2:
+                continue
+            for name, (num, cat) in MODELS.items():
+                for trained_on in TARGETS:
+                    p = fit_predict(num, cat, train, test, trained_on)
+                    rows += [{"model": name, "trained_on": trained_on, "evaluated_on": ev,
+                              "roc_auc": roc_auc_score(test[ev], p), "pr_auc": average_precision_score(test[ev], p)}
+                             for ev in TARGETS]
+    res = pd.DataFrame(rows)
+    return res.groupby(["model", "evaluated_on", "trained_on"])[["roc_auc", "pr_auc"]].agg(["mean", "std"]).round(3)
+
+
+def run_all(df: pd.DataFrame, out: Path, n_repeats: int = 10, n_perm: int = 200, target: str = "myopathy") -> None:
     out.mkdir(parents=True, exist_ok=True)
-    target = "myopathy"
+    other = next(t for t in TARGETS if t != target)
     folds, oof = grouped_cv(df, target, n_repeats)
     folds.to_csv(out / "cv_folds.csv", index=False)
     main, delta = summarise(folds), delta_auc(folds)
@@ -179,15 +246,17 @@ def run_all(df: pd.DataFrame, out: Path, n_repeats: int = 10, n_perm: int = 200)
     no_prid = df[df["trial"] != "2025-PRID"]
     sens = {
         "exclude 2025-PRID (35 d)": summarise(grouped_cv(no_prid, target, n_repeats)[0]),
-        "target max(WS,WB,SM) > 0": summarise(grouped_cv(df, "myopathy_any", n_repeats)[0]),
+        f"target {TARGETS[other]}": summarise(grouped_cv(df, other, n_repeats)[0]),
     }
+    tcomp = target_comparison(df, n_repeats)
     loto = leave_one_trial_out(df, target)
+    scr = screening_scope(df, target, oof["B_audio"], n_repeats)
     plot_roc(df, oof, target, out / "roc.png")
     plot_forest(uni, out / "univariate_forest.png")
 
     prev = df.groupby("trial")[target].agg(["size", "sum", "mean"]).round(3)
     report = [
-        "# Results: vocalisations vs breast myopathy (target: max(WS, WB, SM) >= 1)",
+        f"# Results: vocalisations vs breast myopathy (target: {TARGETS[target]})",
         f"Birds: {len(df)}, positives: {int(df[target].sum())}, pens: {df['pen_uid'].nunique()}. "
         f"Outer CV: StratifiedGroupKFold(5) by pen x {n_repeats} repeats; inner: StratifiedGroupKFold(3) by pen.",
         "\n## Prevalence by trial\n" + md(prev),
@@ -200,7 +269,19 @@ def run_all(df: pd.DataFrame, out: Path, n_repeats: int = 10, n_perm: int = 200)
         f"\nFeatures with FDR q < 0.05: {int((uni['q_fdr_bh'] < 0.05).sum())} of {len(uni)}.",
         "\n### Per-trial consistency of FDR-significant features (same GEE within each trial)\n" + md(consistency),
         *[f"\n## Sensitivity: {k}\n" + md(v) for k, v in sens.items()],
+        "\n## Target comparison: trained on each target, evaluated on the same labels and splits (mean ± sd)\n"
+        "Read within an evaluated_on block: which training target ranks those birds better.\n"
+        + md(tcomp.set_axis([f"{a}_{b}" for a, b in tcomp.columns], axis=1)),
         "\n## Leave-one-trial-out (descriptive: prevalence differs strongly by trial)\n" + md(loto),
+        "\n## Screening scope (barn use: no scale, only sex/age/batch known)",
+        "\n### 1. Audio-only AUC inside each trial\n"
+        "within_trial_cv: model trained and tested within the trial (pen-grouped CV). "
+        "pooled_model: main CV audio model (repeat 0), out-of-fold scores ranked within the trial.\n" + md(scr["within"]),
+        "\n### 2. Baseline without weight (per-fold mean ± sd)\n" + md(scr["no_weight"]),
+        f"\nDelta ROC-AUC (S1 - S0), paired per fold: mean {scr['delta']['mean']}, sd {scr['delta']['sd']}, "
+        f"share of folds > 0: {scr['delta']['share_folds_gt_0']}.",
+        "\n### 3. Acoustic scale: live weight predicted from audio (pen-grouped GroupKFold(5), ridge)\n" + md(scr["r2"]),
+        "\nMyopathy AUC within trial: real weight vs audio-predicted weight\n" + md(scr["scale"]),
         "\nPlots: roc.png, univariate_forest.png. Per-fold metrics: cv_folds.csv.",
     ]
     (out / "REPORT.md").write_text("\n".join(report), encoding="utf-8")
