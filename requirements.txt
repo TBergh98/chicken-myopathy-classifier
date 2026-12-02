@@ -1,6 +1,12 @@
 numpy
 pandas
+scipy
 librosa
 soundfile
-scipy
-tqdm
+PyWavelets
+scikit-learn
+statsmodels
+matplotlib
+openpyxl
+pyarrow
+joblib
