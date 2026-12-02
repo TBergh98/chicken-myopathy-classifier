@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(../dataset-2526/**)",
+      "Read(./.env*)",
+      "Read(./**/*credentials*)",
+      "Read(./session_logs/**)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(gh pr create:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=$(grep -oE '\"(file_path|notebook_path)\" *: *\"[^\"]*\"' | head -1); case \"$f\" in *dataset-2526*) echo 'Blocked: ../dataset-2526 is the raw dataset and is read-only' >&2; exit 2;; esac; exit 0",
+            "statusMessage": "Checking raw-dataset protection"
+          }
+        ]
+      }
+    ]
+  }
+}
